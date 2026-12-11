@@ -4,27 +4,65 @@ package wincred
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"net/url"
+	"strconv"
 
 	winc "github.com/danieljoos/wincred"
 	"github.com/docker/docker-credential-helpers/credentials"
 	"github.com/docker/docker-credential-helpers/registryurl"
 )
 
+// chunkIndexKey marks a credential as a chunk of another credential's secret.
+const chunkIndexKey = "chunk:index"
+
 // Wincred handles secrets using the Windows credential service.
 type Wincred struct{}
 
 // Add adds new credentials to the windows credentials manager.
+//
+// A secret larger than a credential blob is stored in chunk credentials. The
+// server's credential then keeps an empty blob, so that older helpers read an
+// empty secret, never a truncated one.
 func (h Wincred) Add(creds *credentials.Credentials) error {
+	if err := removeChunked(creds.ServerURL); err != nil {
+		return err
+	}
+
 	g := winc.NewGenericCredential(creds.ServerURL)
 	g.UserName = creds.Username
-	g.CredentialBlob = []byte(creds.Secret)
 	g.Persist = winc.PersistLocalMachine
 	g.Attributes = append(g.Attributes, winc.CredentialAttribute{
 		Keyword: "label",
 		Value:   []byte(credentials.CredsLabel),
 	})
 
+	secret := []byte(creds.Secret)
+	if len(secret) <= maxCredentialBlobSize {
+		g.CredentialBlob = secret
+		return g.Write()
+	}
+
+	chunks := chunkSecret(secret)
+	for index, chunk := range chunks {
+		// No label: hides chunks from List and Get, in older helpers too.
+		c := winc.NewGenericCredential(chunkTarget(creds.ServerURL, index))
+		c.UserName = creds.Username
+		c.CredentialBlob = chunk
+		c.Persist = winc.PersistLocalMachine
+		c.Attributes = append(c.Attributes, winc.CredentialAttribute{
+			Keyword: chunkIndexKey,
+			Value:   []byte(strconv.Itoa(index)),
+		})
+		if err := c.Write(); err != nil {
+			return err
+		}
+	}
+	g.Attributes = append(g.Attributes, winc.CredentialAttribute{
+		Keyword: chunkCountKey,
+		Value:   []byte(strconv.Itoa(len(chunks))),
+	})
 	return g.Write()
 }
 
@@ -37,7 +75,12 @@ func (h Wincred) Delete(serverURL string) error {
 	if err != nil {
 		return err
 	}
-	return g.Delete()
+	// Credential first, so a failure cannot leave it referring to missing
+	// chunks.
+	if err := g.Delete(); err != nil {
+		return err
+	}
+	return deleteChunks(serverURL)
 }
 
 // Get retrieves credentials from the windows credentials manager.
@@ -56,10 +99,83 @@ func (h Wincred) Get(serverURL string) (string, string, error) {
 
 	for _, attr := range g.Attributes {
 		if attr.Keyword == "label" && bytes.Equal(attr.Value, []byte(credentials.CredsLabel)) {
-			return g.UserName, string(g.CredentialBlob), nil
+			secret, err := readSecret(g)
+			if err != nil {
+				return "", "", err
+			}
+			return g.UserName, string(secret), nil
 		}
 	}
 	return "", "", credentials.NewErrCredentialsNotFound()
+}
+
+func readSecret(g *winc.GenericCredential) ([]byte, error) {
+	value, chunked := attribute(g, chunkCountKey)
+	if !chunked {
+		return g.CredentialBlob, nil
+	}
+	count, err := parseChunkCount(value)
+	if err != nil {
+		return nil, err
+	}
+	var secret []byte
+	for index := 0; index < count; index++ {
+		c, err := winc.GetGenericCredential(chunkTarget(g.TargetName, index))
+		if err != nil {
+			return nil, fmt.Errorf("reading secret chunk %d of %d: %w", index+1, count, err)
+		}
+		if _, ok := attribute(c, chunkIndexKey); !ok {
+			return nil, fmt.Errorf("credential %q is not a secret chunk", c.TargetName)
+		}
+		secret = append(secret, c.CredentialBlob...)
+	}
+	return secret, nil
+}
+
+// removeChunked removes target's chunks, and target itself if it refers to
+// chunks: a stale chunk count read against new chunks would yield part of the
+// new secret if Add were interrupted.
+func removeChunked(target string) error {
+	g, err := winc.GetGenericCredential(target)
+	if err != nil && !errors.Is(err, winc.ErrElementNotFound) {
+		return err
+	}
+	if g != nil {
+		if _, chunked := attribute(g, chunkCountKey); chunked {
+			if err := g.Delete(); err != nil {
+				return err
+			}
+		}
+	}
+	return deleteChunks(target)
+}
+
+func deleteChunks(target string) error {
+	for index := 0; ; index++ {
+		c, err := winc.GetGenericCredential(chunkTarget(target, index))
+		if err != nil {
+			if errors.Is(err, winc.ErrElementNotFound) {
+				return nil
+			}
+			return err
+		}
+		// Not written by this helper.
+		if _, ok := attribute(c, chunkIndexKey); !ok {
+			return nil
+		}
+		if err := c.Delete(); err != nil {
+			return err
+		}
+	}
+}
+
+func attribute(g *winc.GenericCredential, keyword string) ([]byte, bool) {
+	for _, attr := range g.Attributes {
+		if attr.Keyword == keyword {
+			return attr.Value, true
+		}
+	}
+	return nil, false
 }
 
 func getTarget(serverURL string) (string, error) {
