@@ -3,10 +3,13 @@
 package wincred
 
 import (
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
+	winc "github.com/danieljoos/wincred"
 	"github.com/docker/docker-credential-helpers/credentials"
 )
 
@@ -287,5 +290,216 @@ func TestMissingCredentials(t *testing.T) {
 	_, _, err := helper.Get("https://adsfasdf.wrewerwer.com/asdfsdddd")
 	if !credentials.IsErrCredentialsNotFound(err) {
 		t.Fatalf("expected ErrCredentialsNotFound, got %v", err)
+	}
+}
+
+func chunkCredentials(t *testing.T, serverURL string) []*winc.GenericCredential {
+	t.Helper()
+	var chunks []*winc.GenericCredential
+	for index := 0; ; index++ {
+		c, err := winc.GetGenericCredential(chunkTarget(serverURL, index))
+		if err != nil {
+			if errors.Is(err, winc.ErrElementNotFound) {
+				return chunks
+			}
+			t.Fatalf("failed to read chunk %d: %v", index, err)
+		}
+		chunks = append(chunks, c)
+	}
+}
+
+func chunkCount(g *winc.GenericCredential) string {
+	value, _ := attribute(g, chunkCountKey)
+	return string(value)
+}
+
+func deleteOnCleanup(t *testing.T, serverURL string) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := (Wincred{}).Delete(serverURL); err != nil {
+			t.Errorf("cleanup: failed to delete %q: %v", serverURL, err)
+		}
+	})
+}
+
+func TestWinCredHelperLargeSecret(t *testing.T) {
+	tests := []struct {
+		doc    string
+		size   int
+		chunks int
+	}{
+		{doc: "secret exactly filling the credential blob", size: maxCredentialBlobSize, chunks: 0},
+		{doc: "one byte over the credential blob", size: maxCredentialBlobSize + 1, chunks: 2},
+		{doc: "secret exactly filling two chunks", size: 2 * maxCredentialBlobSize, chunks: 2},
+		{doc: "secret spilling into a ninth chunk", size: 8*maxCredentialBlobSize + 17, chunks: 9},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.doc, func(t *testing.T) {
+			helper := Wincred{}
+			const serverURL = "https://large-secret.docker.io"
+			c := &credentials.Credentials{
+				ServerURL: serverURL,
+				Username:  "large",
+				Secret:    string(testSecret(tc.size)),
+			}
+			deleteOnCleanup(t, serverURL)
+
+			if err := helper.Add(c); err != nil {
+				t.Fatalf("failed to store a %d byte secret: %v", tc.size, err)
+			}
+
+			g, err := winc.GetGenericCredential(serverURL)
+			if err != nil {
+				t.Fatalf("failed to read the raw credential: %v", err)
+			}
+			if chunks := len(chunkCredentials(t, serverURL)); chunks != tc.chunks {
+				t.Errorf("stored %d chunk credentials, expected %d", chunks, tc.chunks)
+			}
+			if tc.chunks == 0 {
+				if len(g.CredentialBlob) != tc.size {
+					t.Errorf("credential blob is %d bytes, expected %d", len(g.CredentialBlob), tc.size)
+				}
+				if count := chunkCount(g); count != "" {
+					t.Errorf("unexpected chunk count %q", count)
+				}
+			} else {
+				if len(g.CredentialBlob) != 0 {
+					t.Errorf("credential blob is %d bytes, expected it to be empty for a chunked secret", len(g.CredentialBlob))
+				}
+				if count, want := chunkCount(g), strconv.Itoa(tc.chunks); count != want {
+					t.Errorf("chunk count is %q, expected %q", count, want)
+				}
+			}
+
+			username, secret, err := helper.Get(serverURL)
+			if err != nil {
+				t.Fatalf("failed to read a %d byte secret: %v", tc.size, err)
+			}
+			if username != c.Username {
+				t.Errorf("expected username %q, got %q", c.Username, username)
+			}
+			if secret != c.Secret {
+				t.Errorf("round-tripped secret is %d bytes, expected %d", len(secret), len(c.Secret))
+			}
+
+			auths, err := helper.List()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := auths[serverURL]; !ok {
+				t.Errorf("stored credential %q is not listed", serverURL)
+			}
+			for target := range auths {
+				if strings.HasPrefix(target, serverURL+":chunk:") {
+					t.Errorf("chunk credential %q is listed", target)
+				}
+			}
+
+			if err := helper.Delete(serverURL); err != nil {
+				t.Fatalf("failed to delete credentials: %v", err)
+			}
+			if _, _, err := helper.Get(serverURL); !credentials.IsErrCredentialsNotFound(err) {
+				t.Fatalf("expected ErrCredentialsNotFound after delete, got %v", err)
+			}
+			if chunks := len(chunkCredentials(t, serverURL)); chunks != 0 {
+				t.Errorf("%d chunk credentials left after delete", chunks)
+			}
+		})
+	}
+}
+
+func TestWinCredHelperReplaceLargeSecret(t *testing.T) {
+	tests := []struct {
+		doc    string
+		size   int
+		chunks int
+	}{
+		{doc: "with a secret that fits in the credential blob", size: 12, chunks: 0},
+		{doc: "with a secret of fewer chunks", size: maxCredentialBlobSize + 1, chunks: 2},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.doc, func(t *testing.T) {
+			helper := Wincred{}
+			const serverURL = "https://replace-secret.docker.io"
+			deleteOnCleanup(t, serverURL)
+
+			large := &credentials.Credentials{
+				ServerURL: serverURL,
+				Username:  "large",
+				Secret:    string(testSecret(4 * maxCredentialBlobSize)),
+			}
+			if err := helper.Add(large); err != nil {
+				t.Fatalf("failed to store a large secret: %v", err)
+			}
+
+			replacement := &credentials.Credentials{
+				ServerURL: serverURL,
+				Username:  "replacement",
+				Secret:    string(testSecret(tc.size)),
+			}
+			if err := helper.Add(replacement); err != nil {
+				t.Fatalf("failed to replace the large secret: %v", err)
+			}
+
+			if chunks := len(chunkCredentials(t, serverURL)); chunks != tc.chunks {
+				t.Errorf("found %d chunk credentials, expected %d", chunks, tc.chunks)
+			}
+			username, secret, err := helper.Get(serverURL)
+			if err != nil {
+				t.Fatalf("failed to read the replaced secret: %v", err)
+			}
+			if username != replacement.Username || secret != replacement.Secret {
+				t.Errorf("expected replaced credentials %q/%d bytes, got %q/%d bytes", replacement.Username, len(replacement.Secret), username, len(secret))
+			}
+		})
+	}
+}
+
+func TestWinCredHelperMissingChunk(t *testing.T) {
+	helper := Wincred{}
+	const serverURL = "https://missing-chunk.docker.io"
+	deleteOnCleanup(t, serverURL)
+
+	c := &credentials.Credentials{
+		ServerURL: serverURL,
+		Username:  "large",
+		Secret:    string(testSecret(3 * maxCredentialBlobSize)),
+	}
+	if err := helper.Add(c); err != nil {
+		t.Fatalf("failed to store a large secret: %v", err)
+	}
+	if err := winc.NewGenericCredential(chunkTarget(serverURL, 2)).Delete(); err != nil {
+		t.Fatalf("failed to delete the last chunk: %v", err)
+	}
+
+	if _, secret, err := helper.Get(serverURL); err == nil {
+		t.Fatalf("expected an error for a missing chunk, got a %d byte secret", len(secret))
+	}
+}
+
+func TestWinCredHelperInterruptedReplace(t *testing.T) {
+	helper := Wincred{}
+	const serverURL = "https://interrupted-replace.docker.io"
+	deleteOnCleanup(t, serverURL)
+
+	c := &credentials.Credentials{
+		ServerURL: serverURL,
+		Username:  "large",
+		Secret:    string(testSecret(2 * maxCredentialBlobSize)),
+	}
+	if err := helper.Add(c); err != nil {
+		t.Fatalf("failed to store a large secret: %v", err)
+	}
+
+	if err := removeChunked(serverURL); err != nil {
+		t.Fatalf("failed to remove the chunked secret: %v", err)
+	}
+	if _, _, err := helper.Get(serverURL); !credentials.IsErrCredentialsNotFound(err) {
+		t.Fatalf("expected ErrCredentialsNotFound, got %v", err)
+	}
+	if chunks := len(chunkCredentials(t, serverURL)); chunks != 0 {
+		t.Errorf("%d chunk credentials left", chunks)
 	}
 }
