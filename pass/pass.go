@@ -88,6 +88,12 @@ func (p Pass) Add(creds *credentials.Credentials) error {
 	}
 
 	encoded := encodeServerURL(creds.ServerURL)
+	unlock, err := lockServer(encoded)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	if _, err := p.runPass(creds.Secret, "insert", "-f", "-m", path.Join(PASS_FOLDER, encoded, creds.Username)); err != nil {
 		return err
 	}
@@ -97,6 +103,9 @@ func (p Pass) Add(creds *credentials.Credentials) error {
 		return err
 	}
 	for _, entry := range usernames {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".gpg") {
+			continue
+		}
 		username := strings.TrimSuffix(entry.Name(), ".gpg")
 		if username != creds.Username {
 			if _, err := p.runPass("", "rm", "-f", path.Join(PASS_FOLDER, encoded, username)); err != nil {

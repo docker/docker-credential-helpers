@@ -5,7 +5,9 @@ package pass
 import (
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/docker/docker-credential-helpers/credentials"
@@ -224,5 +226,132 @@ func TestPassHelperReplace(t *testing.T) {
 	}
 	if stored[serverURL] != "zoe" {
 		t.Errorf("List returned %q; want zoe", stored[serverURL])
+	}
+}
+
+func setupFakePass(t *testing.T, insertDelay string) string {
+	t.Helper()
+	storeDir := t.TempDir()
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+set -eu
+cmd="$1"
+shift
+case "$cmd" in
+  ls)
+    exit 0
+    ;;
+  insert)
+    while [ "$#" -gt 1 ]; do shift; done
+    target="$PASSWORD_STORE_DIR/$1.gpg"
+    mkdir -p "$(dirname "$target")"
+    cat > "$target"
+    ` + insertDelay + `
+    ;;
+  rm)
+    while [ "$#" -gt 1 ]; do shift; done
+    if [ -e "$PASSWORD_STORE_DIR/$1.gpg" ]; then
+      rm -rf "$PASSWORD_STORE_DIR/$1.gpg"
+    else
+      rm -rf "$PASSWORD_STORE_DIR/$1"
+    fi
+    ;;
+  show)
+    cat "$PASSWORD_STORE_DIR/$1.gpg"
+    ;;
+  *)
+    echo "unexpected command: $cmd" >&2
+    exit 1
+    ;;
+esac
+`
+	passBin := filepath.Join(binDir, "pass")
+	if err := os.WriteFile(passBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PASSWORD_STORE_DIR", storeDir)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return storeDir
+}
+
+func TestPassHelperAddIgnoresNonGPGEntries(t *testing.T) {
+	storeDir := setupFakePass(t, "")
+	serverURL := "https://metadata.example.com/v1"
+	encoded := encodeServerURL(serverURL)
+	serverDir := filepath.Join(storeDir, PASS_FOLDER, encoded)
+	if err := os.MkdirAll(filepath.Join(serverDir, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gpgIDPath := filepath.Join(serverDir, ".gpg-id")
+	if err := os.WriteFile(gpgIDPath, []byte("7D851EB72D73BDA0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(serverDir, "alice.gpg"), []byte("alice-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	helper := Pass{}
+	if err := helper.Add(&credentials.Credentials{
+		ServerURL: serverURL,
+		Username:  "zoe",
+		Secret:    "zoe-token",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(gpgIDPath); err != nil {
+		t.Errorf(".gpg-id was removed: %v", err)
+	}
+	if info, err := os.Stat(filepath.Join(serverDir, "subdir")); err != nil || !info.IsDir() {
+		t.Errorf("subdir was removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(serverDir, "alice.gpg")); !os.IsNotExist(err) {
+		t.Errorf("alice.gpg should have been removed, stat err: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(serverDir, "zoe.gpg")); err != nil {
+		t.Errorf("zoe.gpg should exist: %v", err)
+	}
+}
+
+func TestPassHelperAddConcurrent(t *testing.T) {
+	storeDir := setupFakePass(t, "sleep 0.1")
+	serverURL := "https://concurrent.example.com/v1"
+	encoded := encodeServerURL(serverURL)
+	serverDir := filepath.Join(storeDir, PASS_FOLDER, encoded)
+
+	helper := Pass{}
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, username := range []string{"alice", "zoe"} {
+		wg.Add(1)
+		go func(user string) {
+			defer wg.Done()
+			errs <- helper.Add(&credentials.Credentials{
+				ServerURL: serverURL,
+				Username:  user,
+				Secret:    user + "-token",
+			})
+		}(username)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	entries, err := os.ReadDir(serverDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gpgFiles []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".gpg") {
+			gpgFiles = append(gpgFiles, e.Name())
+		}
+	}
+	if len(gpgFiles) != 1 {
+		t.Fatalf("expected exactly 1 credential file after concurrent Add, got %v", gpgFiles)
 	}
 }
